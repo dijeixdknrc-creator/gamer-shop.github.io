@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /admin/
+Disallow: /uploads/orders/
+Disallow: /thanks.php
+Disallow: /track.php
+Disallow: /order.php
+
+Sitemap: http://localhost/shop/sitemap.xml

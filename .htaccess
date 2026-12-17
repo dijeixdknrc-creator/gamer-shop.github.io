@@ -1,0 +1,11 @@
+Options -Indexes
+RewriteEngine On
+RewriteRule ^sitemap\.xml$ sitemap.php [END]
+RewriteRule ^robots\.txt$ robots.php [END]
+# Static assets & shared catalog images for Full-Clone Rented Stores (/shop/s/<slug>/...)
+RewriteRule ^s/[a-z0-9][a-z0-9-]{1,30}[a-z0-9]/(assets/.+)$ $1 [L]
+RewriteRule ^s/[a-z0-9][a-z0-9-]{1,30}[a-z0-9]/(phone-ui/.+\.(?:css|js|png|jpg|jpeg|webp|svg|ico|woff2?))$ $1 [L]
+RewriteRule ^s/[a-z0-9][a-z0-9-]{1,30}[a-z0-9]/(uploads/(?!tenants/|customer_photos/|slips/|support/|rental_slips/).+)$ $1 [L]
+# Dynamic PHP routing for Full-Clone Rented Stores
+RewriteRule ^s/([a-z0-9][a-z0-9-]{1,30}[a-z0-9])/?$ tenant_router.php?t=$1&r= [L,QSA]
+RewriteRule ^s/([a-z0-9][a-z0-9-]{1,30}[a-z0-9])/(.+)$ tenant_router.php?t=$1&r=$2 [L,QSA]

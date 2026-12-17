@@ -1,0 +1,601 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__ . '/includes/functions.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store, max-age=0');
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    http_response_code(405);
+    echo json_encode(['ok'=>false,'error'=>'method']);
+    exit;
+}
+
+$raw = file_get_contents('php://input');
+$input = json_decode((string) $raw, true);
+if (!is_array($input)) {
+    $input = $_POST;
+}
+$action = (string) ($input['action'] ?? '');
+
+/* CSRF: ทุก action เป็น POST และต้องมีโทเค็นจากหน้าเว็บเดียวกัน */
+$csrf = (string) ($input['csrf'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''));
+if (!is_string($csrf) || !hash_equals(csrf_token(), $csrf)) {
+    http_response_code(419);
+    echo json_encode(['ok' => false, 'error' => 'csrf']);
+    exit;
+}
+
+$pdo = db();
+try {
+    $pdo->query('SELECT 1 FROM support_sessions LIMIT 0');
+    $pdo->query('SELECT 1 FROM support_ip_bans LIMIT 0');
+} catch (Throwable $e) {
+error_log('Support chat schema is unavailable: ' . $e->getMessage());
+http_response_code(503);
+echo json_encode(['ok'=>false,'error'=>'service_unavailable']);
+exit;
+}
+
+function support_setting(PDO $pdo, string $key, string $fallback = ''): string
+{
+    $st = $pdo->prepare('SELECT svalue FROM support_settings WHERE skey = ?');
+    $st->execute([$key]);
+    $value = $st->fetchColumn();
+    return $value === false || $value === null || $value === '' ? $fallback : (string) $value;
+}
+
+function support_ip_is_banned(PDO $pdo, string $ipAddress): bool
+{
+    $ipAddress = trim($ipAddress);
+    if (!support_is_public_ip($ipAddress)) {
+        return false;
+    }
+    $st = $pdo->prepare('SELECT 1 FROM support_ip_bans WHERE ip_address = ? AND revoked_at IS NULL LIMIT 1');
+    $st->execute([$ipAddress]);
+    return (bool) $st->fetchColumn();
+}
+
+function support_is_public_ip(string $ipAddress): bool
+{
+    return filter_var(
+        trim($ipAddress),
+        FILTER_VALIDATE_IP,
+        FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+    ) !== false;
+}
+
+function support_client_ip(): string
+{
+    $remote = ip();
+    $isLoopbackProxy = in_array($remote, ['127.0.0.1', '::1'], true);
+    if ($isLoopbackProxy && !empty($_SERVER['HTTP_CF_RAY'])) {
+        $forwarded = trim((string) ($_SERVER['HTTP_CF_CONNECTING_IP'] ?? ''));
+        if (support_is_public_ip($forwarded)) {
+            return $forwarded;
+        }
+    }
+    return $remote;
+}
+
+function support_normalize(string $text): string
+{
+    $text = mb_strtolower(trim($text), 'UTF-8');
+    $text = str_replace(['ครับ','ค่ะ','คะ','นะ','น้า','จ้า','จร้า','ค่ะะ'], '', $text);
+    $text = preg_replace('/[\p{P}\p{S}\s]+/u', ' ', $text);
+    return trim(preg_replace('/\s+/u', ' ', $text) ?: '');
+}
+
+function support_extract_order_no(string $text): ?string
+{
+    if (preg_match('/\b(ORD)[\s_-]*(\d{8})[\s_-]*([A-Z0-9]{4})\b/i', $text, $match)) {
+        return strtoupper($match[1]) . '-' . $match[2] . '-' . strtoupper($match[3]);
+    }
+    return null;
+}
+
+function support_normalize_phone(string $phone): string
+{
+    $digits = preg_replace('/\D+/', '', $phone) ?: '';
+    if (strlen($digits) === 11 && str_starts_with($digits, '66')) {
+        $digits = '0' . substr($digits, 2);
+    }
+    return $digits;
+}
+
+function support_extract_phone(string $text): ?string
+{
+    $withoutOrder = preg_replace('/\bORD[\s_-]*\d{8}[\s_-]*[A-Z0-9]{4}\b/i', ' ', $text) ?: $text;
+    $digits = support_normalize_phone($withoutOrder);
+    return strlen($digits) >= 9 && strlen($digits) <= 11 ? $digits : null;
+}
+
+function support_is_short_order_followup(string $text): bool
+{
+    $normalized = support_normalize($text);
+    $phrases = [
+        'ยัง', 'ยัง?', 'อีกนาน', 'อีกนานไหม', 'ถึงไหน', 'ไงบ้าง', 'เป็นไงบ้าง',
+        'ได้ยัง', 'เสร็จยัง', 'ยังไม่มา', 'ยังไม่ได้', 'รออยู่', 'เงียบเลย',
+        'อัปเดตหน่อย', 'อัพเดทหน่อย', 'เช็กที', 'เช็คที', 'ดูให้หน่อย',
+        'ช่วยเช็ก', 'ช่วยเช็ค', 'เร่งที', 'สรุป', 'ตกลง', 'วันนี้ไหม',
+        'แล้วเมื่อไหร่', 'มีอะไรไหม', 'แล้วไง', 'ไหน',
+    ];
+    foreach ($phrases as $phrase) {
+        if ($normalized === support_normalize($phrase)) return true;
+    }
+    return false;
+}
+
+function support_is_frustrated(string $text): bool
+{
+    $phrases = [
+        'ช้าจัง', 'ช้าเกิน', 'ชักช้า', 'โคตรช้า', 'ช้าอะไร', 'นานเกิน',
+        'รอนาน', 'รอจน', 'รากงอก', 'เป็นชาติ', 'โคตรนาน', 'แม่งนาน',
+        'นานมาก', 'เสียเวลารอ', 'ผิดหวัง', 'เบื่อมาก', 'ไม่ไหวแล้ว',
+        'ห่วยแตก', 'แย่มาก', 'ทำงานกันอยู่ไหม', 'เงียบเลย', 'ไม่มีใครตอบ',
+        'แอดมินหาย', 'แอดมินไม่ตอบ', 'ตอบช้า', 'ตอบหน่อย', 'อ่านแล้วตอบ',
+        'รอชาติหน้า', 'ไวจริง', 'เร็วมากเลย', 'สุดยอด รอ', 'เยี่ยมเลย รอ',
+        'ควย', 'เหี้ย', 'แม่ง', 'วะ', 'ว่ะ',
+    ];
+    foreach ($phrases as $phrase) {
+        if (mb_stripos($text, $phrase) !== false) return true;
+    }
+    return false;
+}
+
+function support_find_key(array $input = []): ?string
+{
+    /* กุญแจsessionมาจาก cookie เท่านั้น — ไม่เชื่อค่าที่ JS ส่งมา */
+    $key = trim((string) ($_COOKIE['support_chat_key'] ?? ''));
+    return preg_match('/^[a-f0-9]{32}$/', $key) ? $key : null;
+}
+
+function support_set_key_cookie(string $key): void
+{
+    setcookie('support_chat_key', $key, [
+        'expires'  => time() + 60 * 60 * 24 * 30,
+        'path'     => customer_cookie_path(),
+        'domain'   => '',
+        'secure'   => customer_secure_request(),
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    $_COOKIE['support_chat_key'] = $key;
+}
+
+function support_session(PDO $pdo, ?string $key): ?array
+{
+    if ($key === null) return null;
+    $st = $pdo->prepare('SELECT * FROM support_sessions WHERE public_key = ?');
+    $st->execute([$key]);
+    $row = $st->fetch();
+    return $row ?: null;
+}
+
+function support_insert_message(PDO $pdo, int $sessionId, string $sender, string $message, ?string $intent = null, ?float $confidence = null, ?array $metadata = null, ?int $adminId = null): int
+{
+    $st = $pdo->prepare('INSERT INTO support_messages (session_id, sender_type, message, intent, confidence, metadata_json, admin_id)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)');
+    $st->execute([
+        $sessionId,
+        $sender,
+        mb_substr($message, 0, 4000),
+        $intent,
+        $confidence,
+        $metadata ? json_encode($metadata, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null,
+        $adminId,
+    ]);
+    $pdo->prepare('UPDATE support_sessions SET last_message_at = NOW(), updated_at = NOW() WHERE id = ?')->execute([$sessionId]);
+    return (int) $pdo->lastInsertId();
+}
+
+function support_detect_intents(string $text): array
+{
+    $t = support_normalize($text);
+    $rules = [
+        'human_handoff' => [
+            'ขอคุยกับแอดมิน','คุยกับแอดมิน','ขอคุยกับคน','คุยกับคนจริง','ขอคนจริง',
+            'ไม่อยากคุยกับบอท','ขอเจ้าหน้าที่','ติดต่อเจ้าหน้าที่','ติดต่อแอดมิน',
+            'ขอเบอร์','ขอไลน์','ขอ line','ขอช่องทางติดต่อ','คุยกับผู้ดูแล',
+            'ขอร้องเรียนกับเจ้าหน้าที่','มีแอดมินไหม','แอดมินอยู่ไหม',
+            'ติดต่อใครได้บ้าง','ขอคนช่วย','ขอคุยกับคนจริง',
+        ],
+        'admin_complaint' => [
+            'แอดมินตอบช้า','แอดมินไม่ตอบ','แอดมินหาย','แอดมินไปไหน','แอดมินเห็นไหม',
+            'ไม่มีใครตอบ','ทักไปแล้วเงียบ','อ่านแล้วไม่ตอบ','ตอบหน่อย','ช่วยตอบที',
+            'ติดต่อไม่ได้','รอแอดมิน','แอดมินตอบช้าควย','แอดมินหายหัว',
+            'บริการแย่มาก','บริการห่วย','ผิดหวังมาก','แบบนี้ก็ได้เหรอ','ไม่ไหวแล้ว',
+        ],
+        'order_status' => [
+            'เช็กออเดอร์','เช็คออเดอร์','เช็กออเดอร์ให้','เช็คออเดอร์ให้',
+            'ตรวจสอบออเดอร์','เช็กสถานะ','เช็คสถานะ','สถานะออเดอร์','สถานะอะไร',
+            'ของอยู่ไหน','ส่งถึงไหน','ถึงไหน','ไปถึงไหน','ประวัติออเดอร์',
+            'ออเดอร์หาย','ออเดอร์ล่าสุด','ดูรายการ','ดูให้หน่อย','เช็กที','เช็คที',
+            'เช็กหน่อย','เช็คหน่อย','ดูหน่อย','ได้ยัง','เสร็จยัง',
+            'pending','processing','completed','อัปเดต','อัพเดท','ไม่ขยับ','สถานะเหมือนเดิม',
+        ],
+        'progress_delay' => [
+            'อีกกี่นาที','อีกนาน','รอนาน','รอมา','รอจน','อีกกี่ชาติ','ช้ามาก',
+            'ช้า','ช้าจัง','ช้าเกิน','ชักช้า','โคตรช้า','นานเกิน','นานมาก','นานจัด',
+            'รากงอก','รอเป็นชาติ','เมื่อไหร่','เมื่อไหร่จะได้','เมื่อไหร่จะเสร็จ',
+            'ได้วันนี้','คืนนี้ทัน','พรุ่งนี้ได้','เร็วๆ','เร็ว ๆ','เร่งที','ช่วยเร่ง',
+            'ค้างนาน','ยังอีกเหรอ','ยังไม่เสร็จ','สั่งตั้งนาน','สั่งไปแล้วเงียบ',
+            'รออยู่','เสียเวลารอ','เออ รอไป','ทำอะไรอยู่','ทำงานกันอยู่ไหม','มีคนทำออเดอร์ไหม','ตกลงทำอยู่',
+            'เงียบเลย','อัปเดตหน่อย','อัพเดทหน่อย','สรุปจะได้ไหม','ถ้าทำไม่ได้',
+            'ไวจริง','เร็วมากเลย','บริการดีจัง','สุดยอด รอ','เยี่ยมเลย รอ',
+        ],
+        'payment' => [
+            'จ่ายแล้ว','ชำระแล้ว','สลิป','แนบสลิป','ชำระเงิน','qr','โอนเงิน',
+            'เงินตัดแล้ว','ตัดเงินแล้ว','จ่ายไปแล้ว','จ่ายซ้ำ','ชำระซ้ำ',
+            'ขึ้นรอชำระ','รอตรวจสลิป','สลิปไม่ผ่าน','ชำระไม่ผ่าน','จ่ายแล้วไม่ขึ้น',
+        ],
+        'refund' => [
+            'เงินคืน','ขอคืนเงิน','คืนกี่วัน','คืนเข้าบัญชี','คืนเข้าวอลเล็ต',
+            'คืนเต็ม','เงินหาย','จ่ายซ้ำ','ได้เงินคืนหรือยัง','คืนหรือยัง','refund',
+        ],
+        'cancel' => ['ยกเลิก','cancel','เลิกสั่ง','ปิดออเดอร์','ออเดอร์ถูกยกเลิก','ใครยกเลิก'],
+        'product' => [
+            'ราคาเท่าไหร่','ราคาเท่าไร','เท่าไหร่','แพ็กเล็ก','แพ็กเกจ','คุ้มกว่า',
+            'สินค้า','มีโปร','โปรโมชั่น','โปร','coupon','คูปอง','หมวด','ของหมด',
+            'สินค้าหมด','มีขายไหม','มีอันนี้ไหม',
+        ],
+        'how_to' => [
+            'สั่งยังไง','สั่งซื้อยังไง','กดตรงไหน','ใส่ uid','ใส่ id','เซิร์ฟเวอร์',
+            'กรอกอะไร','ต้องทำอะไร','วิธีสั่ง','สั่งผ่านมือถือ','ต้องล็อกอินเกมไหม',
+        ],
+        'safety' => [
+            'ปลอดภัย','รหัสผ่าน','รหัสเกม','otp','ข้อมูลส่วนตัว','สลิปเก็บไหม',
+            'uid จะมีปัญหา','ต้องให้รหัส','ต้องบอกรหัส','ขอรหัสเกม',
+        ],
+        'website_issue' => [
+            'เว็บค้าง','หน้าจอขาว','กดแล้วไม่มี','เข้าเว็บไม่ได้','ใช้ safari',
+            'มือถือ','สมัครไม่ได้','ล็อกอินไม่ได้','ล็อกอินไม่เข้า','เว็บล่ม',
+            'แอปค้าง','ปุ่มไม่ทำงาน','จ่ายแล้วหน้าเว็บค้าง',
+        ],
+        'not_received' => [
+            'ของไม่เข้า','เติมไม่เข้า','ยังไม่เข้า','ไม่เข้า','ไม่มา','ยังไม่มา',
+            'ยอดไม่ขึ้น','เพชรไม่มา','เติมผิด','ได้ไม่ครบ','ของไม่ครบ',
+            'หายไปไหน','completed แต่','ขึ้นสำเร็จแต่','ได้รับไม่ครบ',
+        ],
+        'greeting' => ['สวัสดี','หวัดดี','hello','hi','เฮ้','มีคนไหม'],
+    ];
+    $hits = [];
+    foreach ($rules as $intent => $phrases) {
+        foreach ($phrases as $phrase) {
+            $normalizedPhrase = support_normalize($phrase);
+            if ($t !== '' && $normalizedPhrase !== '' && mb_stripos($t, $normalizedPhrase) !== false) {
+                $hits[$intent] = true;
+                break;
+            }
+        }
+    }
+    if (!$hits) $hits['unknown'] = true;
+    return array_keys($hits);
+}
+
+function support_mask_phone(string $phone): string
+{
+    $digits = preg_replace('/\D+/', '', $phone);
+    if (strlen($digits) < 4) return '***';
+    return substr($digits, 0, 3) . '***' . substr($digits, -3);
+}
+
+function support_knowledge_match(PDO $pdo, string $text): ?array
+{
+    $rows = $pdo->query('SELECT * FROM support_knowledge WHERE is_active = 1')->fetchAll();
+    $target = support_normalize($text);
+    if ($target === '') return null;
+    $best = null;
+    $bestScore = 0;
+    foreach ($rows as $row) {
+        $candidates = [(string) $row['question']];
+        $keywords = preg_split('/[\s,;|]+/u', (string) ($row['keywords'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+        $variants = json_decode((string) ($row['variants_json'] ?? '[]'), true);
+        if (is_array($variants)) $candidates = array_merge($candidates, $variants);
+        foreach ($candidates as $candidate) {
+            $candidate = support_normalize((string) $candidate);
+            if ($candidate === '') continue;
+            $score = 0;
+            if ($target === $candidate) $score = 1;
+            elseif (mb_strlen($candidate) >= 2 && mb_stripos($target, $candidate) !== false) $score = .88;
+            elseif (mb_strlen($target) >= 4 && mb_stripos($candidate, $target) !== false) $score = .78;
+            else {
+                $a = array_filter(explode(' ', $candidate));
+                $b = array_filter(explode(' ', $target));
+                $overlap = count(array_intersect($a, $b));
+                $score = $overlap > 0 ? $overlap / max(count($a), 1) : 0;
+            }
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $best = [$row, $score];
+            }
+        }
+        $keywordMatches = 0;
+        if (is_array($keywords)) {
+            foreach ($keywords as $keyword) {
+                $keyword = support_normalize((string) $keyword);
+                if (mb_strlen($keyword) >= 2 && mb_stripos($target, $keyword) !== false) {
+                    $keywordMatches++;
+                }
+            }
+        }
+        if ($keywordMatches >= 2) {
+            $score = min(.72, .52 + (.05 * min($keywordMatches, 4)));
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $best = [$row, $score];
+            }
+        }
+    }
+    return $bestScore >= .55 ? $best : null;
+}
+
+if ($action === 'start') {
+    $clientIp = support_client_ip();
+    if (support_ip_is_banned($pdo, $clientIp)) {
+        http_response_code(403);
+        echo json_encode(['ok'=>false,'error'=>'banned']);
+        exit;
+    }
+    /* เปิดแชทซ้ำต้องได้บทสนทนาเดิม ไม่สร้าง session ใหม่ทุกครั้งที่รีเฟรช */
+    $existingKey = support_find_key();
+    $existing = support_session($pdo, $existingKey);
+    if ($existing !== null && !support_ip_is_banned($pdo, (string) ($existing['visitor_ip'] ?? ''))) {
+        support_set_key_cookie((string) $existingKey);
+        echo json_encode([
+            'ok'=>true, 'session_id'=>(int) $existing['id'], 'restored'=>true,
+            'status'=>(string) $existing['status'],
+        ]);
+        exit;
+    }
+    if (filter_var($clientIp, FILTER_VALIDATE_IP) !== false) {
+        $newSt = $pdo->prepare('SELECT COUNT(*) FROM support_sessions
+                                WHERE visitor_ip=? AND created_at>=DATE_SUB(NOW(), INTERVAL 10 MINUTE)');
+        $newSt->execute([$clientIp]);
+        if ((int) $newSt->fetchColumn() >= 20) {
+            http_response_code(429);
+            echo json_encode(['ok'=>false,'error'=>'rate']);
+            exit;
+        }
+    }
+    $key = bin2hex(random_bytes(16));
+    $welcome = support_setting($pdo, 'welcome', 'สวัสดีครับ มีอะไรให้ช่วยเช็กหรือสอบถามได้เลยครับ');
+    $customer = customer_user();
+    $st = $pdo->prepare('INSERT INTO support_sessions (public_key, customer_account_id, visitor_name, visitor_phone, visitor_ip, context_json, status, last_message_at)
+                         VALUES (?, ?, ?, ?, ?, ?, "open", NOW())');
+    $st->execute([
+        $key,
+        $customer ? (int) $customer['id'] : null,
+        $customer ? (string) $customer['display_name'] : null,
+        $customer && $customer['phone'] !== '' ? (string) $customer['phone'] : null,
+        filter_var($clientIp, FILTER_VALIDATE_IP) ? $clientIp : null,
+        json_encode(['page'=>(string)($_SERVER['HTTP_REFERER'] ?? '')], JSON_UNESCAPED_UNICODE),
+    ]);
+    $sessionId = (int) $pdo->lastInsertId();
+    support_insert_message($pdo, $sessionId, 'assistant', $welcome, 'greeting', 1);
+    support_set_key_cookie($key);
+    echo json_encode(['ok'=>true,'session_id'=>$sessionId,'restored'=>false,'message'=>$welcome]);
+    exit;
+}
+
+$key = support_find_key($input);
+$session = support_session($pdo, $key);
+if (!$session) {
+    http_response_code(401);
+    echo json_encode(['ok'=>false,'error'=>'session']);
+    exit;
+}
+$clientIp = support_client_ip();
+if (support_ip_is_banned($pdo, $clientIp) || support_ip_is_banned($pdo, (string) ($session['visitor_ip'] ?? ''))) {
+    http_response_code(403);
+    echo json_encode(['ok'=>false,'error'=>'banned']);
+    exit;
+}
+$sessionId = (int) $session['id'];
+
+if ($action === 'poll') {
+    $since = max(0, (int) ($input['since'] ?? 0));
+    $st = $pdo->prepare('SELECT id, sender_type, message, intent, confidence, created_at FROM support_messages
+                         WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT 100');
+    $st->execute([$sessionId, $since]);
+    $messages = $st->fetchAll();
+    echo json_encode(['ok'=>true,'status'=>$session['status'],'messages'=>$messages]);
+    exit;
+}
+
+if ($action === 'send') {
+    $text = trim((string) ($input['message'] ?? ''));
+    if ($text === '') {
+        echo json_encode(['ok'=>false,'error'=>'empty']);
+        exit;
+    }
+    $rate = $pdo->prepare('SELECT COUNT(*) FROM support_messages
+                           WHERE session_id=? AND sender_type="customer" AND created_at>=DATE_SUB(NOW(), INTERVAL 1 MINUTE)');
+    $rate->execute([$sessionId]);
+    if ((int) $rate->fetchColumn() >= 12) {
+        http_response_code(429);
+        echo json_encode(['ok'=>false,'error'=>'rate']);
+        exit;
+    }
+    if (mb_strlen($text) > 4000) $text = mb_substr($text, 0, 4000);
+    $context = json_decode((string) ($session['context_json'] ?? '{}'), true);
+    $context = is_array($context) ? $context : [];
+    $orderFromText = support_extract_order_no($text);
+    $phoneFromText = support_extract_phone($text);
+    if ($orderFromText !== null) $input['order_no'] = $orderFromText;
+    if ($phoneFromText !== null) $input['phone'] = $phoneFromText;
+
+    $customerMessageId = support_insert_message($pdo, $sessionId, 'customer', $text);
+
+    $intents = support_detect_intents($text);
+    $hasOrderContext = !empty($context['order_no']);
+    $shortFollowup = support_is_short_order_followup($text);
+    if ($orderFromText !== null || $phoneFromText !== null || $shortFollowup) {
+        $intents[] = 'order_status';
+    }
+    $intents = array_values(array_unique(array_filter($intents, static fn ($intent) => $intent !== 'unknown')));
+    if (!$intents) $intents = ['unknown'];
+    $primary = $intents[0];
+    $isOrderInquiry = $orderFromText !== null
+        || $phoneFromText !== null
+        || $shortFollowup
+        || in_array('order_status', $intents, true)
+        || in_array('progress_delay', $intents, true)
+        || in_array('not_received', $intents, true)
+        || in_array('refund', $intents, true)
+        || in_array('cancel', $intents, true);
+    $wantsHandoff = in_array('human_handoff', $intents, true) || in_array('admin_complaint', $intents, true);
+    $frustrated = support_is_frustrated($text);
+    $confidence = .55;
+    $answer = '';
+
+    if ($wantsHandoff && !$isOrderInquiry) {
+        $confidence = .95;
+        $answer = ($frustrated ? 'ขออภัยที่ทำให้คุณไม่สะดวกและต้องรอครับ ' : '')
+            . support_setting($pdo, 'handoff', 'กำลังส่งเรื่องให้แอดมินตรวจสอบครับ')
+            . ' ขณะนี้ยังไม่มีข้อมูลยืนยันเวลาที่เจ้าหน้าที่จะตอบกลับ หากเป็นเรื่องออเดอร์ ส่งเลขออเดอร์และเบอร์โทรที่ใช้สั่งมาได้ครับ';
+        $pdo->prepare('UPDATE support_sessions SET status = "awaiting_admin", assigned_admin_id = NULL, updated_at = NOW() WHERE id = ?')->execute([$sessionId]);
+        $pdo->prepare('INSERT INTO support_unknowns (session_id, message, detected_intent, response_attempt, reason, status)
+                       VALUES (?, ?, ?, ?, ?, "new")')->execute([$sessionId, $text, $primary, $answer, 'ลูกค้าขอเจ้าหน้าที่หรือร้องเรียนการบริการ']);
+    } else {
+        $knowledge = $isOrderInquiry ? null : support_knowledge_match($pdo, $text);
+        if ($knowledge) {
+            [$row, $score] = $knowledge;
+            $confidence = max(.55, min(.99, (float) $score));
+            $answer = (string) $row['answer'];
+            $primary = (string) ($row['category'] !== '' ? $row['category'] : $primary);
+        } elseif ($isOrderInquiry) {
+            $orderNo = support_extract_order_no((string) ($input['order_no'] ?? ''))
+                ?? trim((string) ($context['order_no'] ?? ''));
+            $phone = support_normalize_phone((string) ($input['phone'] ?? ($context['phone'] ?? '')));
+            if ($orderNo === '') {
+                $confidence = .58;
+                $answer = ($frustrated ? 'ขออภัยที่ทำให้กังวลหรือรอนานครับ ' : '')
+                    . ($phone !== ''
+                        ? 'ได้รับเบอร์โทรแล้วครับ กรุณาส่งเลขออเดอร์รูปแบบ ORD-YYYYMMDD-XXXX เพื่อค้นหารายการให้ถูกต้อง'
+                        : 'ช่วยส่งเลขออเดอร์ (รูปแบบ ORD-YYYYMMDD-XXXX) และเบอร์โทรที่ใช้สั่ง เพื่อยืนยันรายการก่อนตรวจสอบครับ');
+            } elseif ($phone === '') {
+                $context['order_no'] = $orderNo;
+                $pdo->prepare('UPDATE support_sessions SET context_json = ? WHERE id = ?')->execute([json_encode($context, JSON_UNESCAPED_UNICODE), $sessionId]);
+                $confidence = .58;
+                $answer = ($frustrated ? 'ขออภัยที่ทำให้ต้องรอครับ ' : '')
+                    . 'พบเลขออเดอร์แล้ว กรุณาส่งเบอร์โทรที่ใช้สั่งเพื่อยืนยันตัวตนก่อนตรวจสอบสถานะครับ';
+            } else {
+                $st = $pdo->prepare('SELECT id, order_no, status, payment_status, total, customer_name, customer_phone, updated_at
+                                     FROM orders
+                                     WHERE order_no = ?
+                                       AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(customer_phone, "-", ""), " ", ""), "+", ""), "(", ""), ")", "") = ?
+                                     LIMIT 1');
+                $st->execute([$orderNo, $phone]);
+                $order = $st->fetch();
+                if (!$order) {
+                    $confidence = .35;
+                    $answer = 'ยังไม่พบออเดอร์ที่ตรงกับเลขและเบอร์ที่ให้มาครับ กรุณาตรวจรูปแบบเลขออเดอร์/เบอร์โทรอีกครั้ง หากถูกต้องแล้วให้พิมพ์ “ขอคุยกับแอดมิน” เพื่อส่งต่อให้ตรวจสอบ';
+                } else {
+                    // เก็บ order_id ไว้อ้างอิงในคอลัมน์ sessions ตามเดิม แต่ไม่วาง order_no ไว้ใน context_json
+                    // เพื่อไม่ให้ข้อความใหม่ถูกนำไปตรวจสอบออเดอร์เดิมซ้ำโดยอัตโนมัติ
+                    unset($context['order_no'], $context['order_id']);
+                    $context['phone'] = $phone;
+                    $pdo->prepare('UPDATE support_sessions SET order_id = ?, visitor_phone = ?, context_json = ? WHERE id = ?')
+                        ->execute([(int) $order['id'], $phone, json_encode($context, JSON_UNESCAPED_UNICODE), $sessionId]);
+                    $statusMap = [
+                        'new'=>'รับออเดอร์ใหม่','awaiting_payment'=>'รอชำระเงิน','awaiting_slip'=>'รอตรวจสลิป',
+                        'paid'=>'ชำระเงินแล้ว','processing'=>'กำลังดำเนินการ','completed'=>'ดำเนินการสำเร็จ','cancelled'=>'ยกเลิก',
+                    ];
+                    $statusLabel = $statusMap[(string)$order['status']] ?? (string)$order['status'];
+                    $paymentMap = ['unpaid'=>'ยังไม่ชำระ','pending'=>'รอตรวจสอบ','verified'=>'ยืนยันแล้ว','rejected'=>'สลิปไม่ผ่าน','paid'=>'ชำระแล้ว'];
+                    $paymentLabel = $paymentMap[(string)$order['payment_status']] ?? (string)$order['payment_status'];
+                    $confidence = .98;
+                    $answer = ($frustrated ? 'ขออภัยที่ทำให้ต้องรอครับ เข้าใจว่าการรอโดยไม่มีความคืบหน้าน่ากังวล ' : '')
+                        . 'ตรวจพบออเดอร์ ' . e((string)$order['order_no'])
+                        . ' (' . e(mask_customer_name((string)$order['customer_name'])) . ') ขณะนี้สถานะ "' . $statusLabel
+                        . '" และการชำระเงิน "' . $paymentLabel . '" ยอด '
+                        . number_format((float)$order['total'], 2) . ' บาท อัปเดตล่าสุด '
+                        . e(date('d/m/Y H:i', strtotime((string)$order['updated_at']))) . ' ครับ';
+                    if ((string)$order['status'] === 'completed') {
+                        $answer .= ' หากสินค้าไม่เข้า/ได้ไม่ครบ กรุณาตรวจ UID หรือเซิร์ฟเวอร์ที่กรอกก่อน แล้วพิมพ์ “ขอคุยกับแอดมิน” พร้อมภาพหน้าจอได้ครับ';
+                    } elseif ((string)$order['status'] === 'cancelled') {
+                        $answer .= ' ออเดอร์นี้ถูกยกเลิกแล้ว หากมีการชำระเงินหรือขอคืนเงิน เจ้าหน้าที่ต้องตรวจสอบหลักฐานก่อน ยังไม่สามารถยืนยันการคืนเงินจากสถานะนี้ได้ครับ';
+                    } elseif (in_array((string)$order['status'], ['processing','paid','new'], true)) {
+                        $answer .= ' ขณะนี้ยังไม่มีเวลาสำเร็จที่ยืนยันได้ จึงไม่ขอคาดเดาเวลา หากต้องการให้เจ้าหน้าที่ช่วยตรวจเพิ่ม พิมพ์ “ขอคุยกับแอดมิน” ได้ครับ';
+                    }
+                }
+            }
+        } elseif (in_array('refund', $intents, true)) {
+            $confidence = .7;
+            $answer = 'เรื่องเงิน/การคืนเงินจะตรวจสอบเป็นรายออเดอร์และต้องยืนยันหลักฐานการชำระเงินก่อนครับ กรุณาส่งเลขออเดอร์ เบอร์ที่ใช้สั่ง และปัญหาที่พบ';
+        } elseif (in_array('cancel', $intents, true)) {
+            $confidence = .68;
+            $answer = 'การยกเลิกออเดอร์ตรวจสอบตามสถานะปัจจุบันและเงื่อนไขการชำระเงินครับ หากระบุเลขออเดอร์และเบอร์ที่ใช้สั่ง ระบบจะเช็กสถานะให้ แต่การยกเลิกต้องผู้ดูแลอนุมัติ';
+        } elseif (in_array('payment', $intents, true)) {
+            $confidence = .76;
+            $answer = 'เมื่อชำระเงินแล้วให้แนบสลิปในหน้าขอบคุณหรือหน้าติดตามคำสั่งซื้อ ระบบจะบันทึกไว้รอตรวจ จากนั้นแอดมินจะอัปเดตสถานะให้ครับ';
+        } elseif (in_array('how_to', $intents, true)) {
+            $confidence = .82;
+            $answer = 'วิธีสั่งซื้อ: เลือกสินค้าและแพ็กเกจ → กรอก UID/Player ID หรือข้อมูลที่ระบบกำหนด → ตรวจสอบยอด → กดสั่งซื้อ → เลือกวิธีชำระเงินและแนบสลิปได้ในหน้าขอบคุณหรือหน้าติดตามคำสั่งซื้อครับ';
+        } elseif (in_array('safety', $intents, true)) {
+            $confidence = .84;
+            $answer = 'ไม่ควรส่งรหัสผ่าน OTP หรือรหัสเกมให้แชทหรือบุคคลใดครับ ระบบโดยปกติใช้ UID/Player ID เท่านั้น หากถูกขอข้อมูลที่ละเอียดกว่านี้ให้ส่งต่อแอดมินเพื่อยืนยันได้ทันที';
+        } elseif (in_array('product', $intents, true)) {
+            $st = $pdo->query("SELECT name, pricing_type, unit_price, promo_price, promo_start, promo_end FROM products
+                               WHERE status = 'published' AND deleted_at IS NULL
+                               ORDER BY sort_order, id DESC LIMIT 5");
+            $products = $st->fetchAll();
+            if ($products) {
+                $lines = [];
+                foreach ($products as $p) {
+                    $price = $p['promo_price'] !== null ? (float)$p['promo_price'] : (float)$p['unit_price'];
+                    $lines[] = $p['name'] . ' เริ่มต้น ' . number_format($price, 2) . ' บาท';
+                }
+                $confidence = .82;
+                $answer = 'ตัวอย่างสินค้าราคาปัจจุบันครับ: ' . implode(' • ', $lines) . ' สามารถเปิดหน้าสินค้าเพื่อดูแพ็กเกจและตัวเลือกทั้งหมดได้ครับ';
+            } else {
+                $answer = 'ขณะนี้ยังไม่มีข้อมูลสินค้าพร้อมแสดงราคาในระบบครับ';
+                $confidence = .4;
+            }
+        } elseif (in_array('website_issue', $intents, true)) {
+            $confidence = .65;
+            $answer = 'ลองรีเฟรชหน้า/ปิดเปิดแท็บและใช้เบราว์เซอร์ล่าสุดก่อนครับ หากยังค้างหรือหน้าจอขาว กรุณาส่งรูปหน้าจอและอุปกรณ์/เบราว์เซอร์ที่ใช้เพื่อให้แอดมินตรวจสอบ';
+        } elseif (in_array('greeting', $intents, true)) {
+            $confidence = .9;
+            $answer = 'สวัสดีครับ สามารถสอบถามสถานะออเดอร์ ราคา/โปรโมชั่น วิธีสั่งซื้อ การชำระเงิน หรือขอคุยกับแอดมินได้เลยครับ';
+        } else {
+            $confidence = .35;
+            $answer = support_setting($pdo, 'unknown', 'ตอนนี้ยังไม่พบข้อมูลที่ยืนยันได้ชัดเจนครับ');
+            $pdo->prepare('INSERT INTO support_unknowns (session_id, message, detected_intent, response_attempt, reason, status)
+                           VALUES (?, ?, ?, ?, ?, "new")')->execute([$sessionId, $text, $primary, $answer, 'ไม่พบ knowledge ที่มีความมั่นใจเพียงพอ']);
+        }
+        if ($isOrderInquiry && in_array('refund', $intents, true)) {
+            $answer .= ' ส่วนการคืนเงินต้องให้เจ้าหน้าที่ตรวจสอบออเดอร์และหลักฐานชำระเงินก่อน ระบบยังไม่ยืนยันยอดหรือเวลาคืนเงินครับ';
+        }
+        if ($isOrderInquiry && in_array('cancel', $intents, true)) {
+            $answer .= ' ระบบยังไม่ได้ยกเลิกออเดอร์ให้อัตโนมัติ การยกเลิกต้องตรวจสถานะและให้เจ้าหน้าที่ดำเนินการครับ';
+        }
+        if ($isOrderInquiry && in_array('payment', $intents, true)) {
+            $answer .= ' หากเพิ่งชำระเงิน กรุณาแนบสลิปในหน้าขอบคุณ/ติดตามออเดอร์ และอย่าชำระซ้ำจนกว่าจะตรวจสถานะล่าสุดครับ';
+        }
+        if ($wantsHandoff && $isOrderInquiry) {
+            $pdo->prepare('UPDATE support_sessions SET status = "awaiting_admin", assigned_admin_id = NULL, updated_at = NOW() WHERE id = ?')->execute([$sessionId]);
+            $pdo->prepare('INSERT INTO support_unknowns (session_id, message, detected_intent, response_attempt, reason, status)
+                           VALUES (?, ?, ?, ?, ?, "new")')->execute([$sessionId, $text, $primary, $answer, 'ลูกค้าถามออเดอร์และร้องขอเจ้าหน้าที่']);
+            $answer .= ' ส่งบทสนทนานี้ให้เจ้าหน้าที่ตรวจต่อแล้วครับ ขณะนี้ยังไม่มีเวลาตอบกลับที่ยืนยันได้';
+            $confidence = max($confidence, .88);
+        }
+    }
+
+    $assistantMessageId = support_insert_message($pdo, $sessionId, 'assistant', $answer, $primary, $confidence);
+    $pdo->prepare('UPDATE support_sessions SET updated_at = NOW() WHERE id = ?')->execute([$sessionId]);
+
+    echo json_encode([
+        'ok'=>true,
+        'message'=>$answer,
+        'message_id'=>$assistantMessageId,
+        'intent'=>$primary,
+        'confidence'=>$confidence,
+        'status'=>$pdo->query('SELECT status FROM support_sessions WHERE id=' . (int)$sessionId)->fetchColumn(),
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+http_response_code(400);
+echo json_encode(['ok'=>false,'error'=>'unknown_action']);
